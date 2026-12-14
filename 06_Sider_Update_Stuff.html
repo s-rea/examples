@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Web Audio: Pull vs Push</title>
+  </head>
+  <body>
+    <h1>Slider to Variable: Pull vs Push</h1>
+
+    <!-- ============================================================
+     EXAMPLE 1 MARKUP: the function PULLS the value when it runs
+     ============================================================ -->
+    <h2>Example 1: Pull (read once when the note is made)</h2>
+    <p>
+      The slider only changes a variable. Nothing else happens. When you press
+      the button, the function reads that variable once and copies it into the
+      new oscillator. Moving the slider afterwards does not affect notes that
+      are already playing.
+    </p>
+    <p>
+      Detune: <span id="detune1Readout">0</span> cents<br />
+      <input
+        id="detune1Slider"
+        type="range"
+        min="-1200"
+        max="1200"
+        step="1"
+        value="0"
+      />
+    </p>
+    <p><button id="play1">Play 220 Hz note (2 seconds)</button></p>
+
+    <hr />
+
+    <!-- ============================================================
+     EXAMPLE 2 MARKUP: the slider PUSHES the value to every voice
+     ============================================================ -->
+    <h2>Example 2: Push (update every playing voice live)</h2>
+    <p>
+      Each press creates a new Voice object and adds it to a list. When the
+      slider moves, it updates the variable AND loops through the list, pushing
+      the new value into every voice that is playing.
+    </p>
+    <p>
+      Detune: <span id="detune2Readout">0</span> cents<br />
+      <input
+        id="detune2Slider"
+        type="range"
+        min="-1200"
+        max="1200"
+        step="1"
+        value="0"
+      />
+    </p>
+    <p>
+      <button id="play2">New note</button>
+      <button id="stopAll">Stop all</button>
+    </p>
+    <p>Active voices: <span id="voiceCount">0</span></p>
+
+    <script>
+      // ================================================================
+      // SHARED SETUP
+      // ================================================================
+
+      // One AudioContext is shared by both examples.
+      // Browsers block audio until the user interacts with the page,
+      // so we create it the first time a button is pressed.
+      let ctx = null;
+
+      function getContext() {
+        if (!ctx) {
+          ctx = new AudioContext();
+        }
+        ctx.resume(); // make sure it is running (needed in some browsers)
+        return ctx;
+      }
+
+      // ================================================================
+      // EXAMPLE 1: PULL
+      //
+      // THE KEY IDEA:
+      //   The slider writes to a top-level variable.
+      //   The function READS that variable at the moment it is called.
+      //   After that, the oscillator has its own copy of the number,
+      //   and later slider moves cannot reach it.
+      // ================================================================
+
+      // The top-level variable. This is the "storage box" the slider fills.
+      let detune = 0;
+
+      const detune1Slider = document.getElementById("detune1Slider");
+      const detune1Readout = document.getElementById("detune1Readout");
+
+      // STEP 1: The slider updates the variable. That is ALL it does.
+      // It does not know about any oscillators.
+      detune1Slider.addEventListener("input", () => {
+        detune = Number(detune1Slider.value); // store the new value
+        detune1Readout.textContent = detune; // show it on the page
+      });
+
+      // STEP 2: The function that makes a note.
+      function playNoteExample1() {
+        const ac = getContext();
+        const now = ac.currentTime;
+
+        // Create the oscillator at 220 Hz.
+        const osc = ac.createOscillator();
+        osc.frequency.value = 220;
+
+        // >>> THIS IS THE IMPORTANT LINE <<<
+        // We PULL the current value of the variable and copy it in.
+        // This happens once, right now. The oscillator keeps this number
+        // even if the slider (and the variable) change later.
+        osc.detune.value = detune;
+
+        // A gain node so the note fades in and out without clicks.
+        const amp = ac.createGain();
+        amp.gain.setValueAtTime(0, now);
+        amp.gain.linearRampToValueAtTime(0.2, now + 0.02); // quick fade in
+        amp.gain.setValueAtTime(0.2, now + 1.9);
+        amp.gain.linearRampToValueAtTime(0, now + 2); // fade out
+
+        // Connect: oscillator -> gain -> speakers
+        osc.connect(amp);
+        amp.connect(ac.destination);
+
+        // Play for two seconds, then stop.
+        osc.start(now);
+        osc.stop(now + 2);
+      }
+
+      document
+        .getElementById("play1")
+        .addEventListener("click", playNoteExample1);
+
+      // ================================================================
+      // EXAMPLE 2: PUSH
+      //
+      // THE KEY IDEA:
+      //   The slider still writes to a top-level variable, but it ALSO
+      //   sends the new value out to every voice that is playing.
+      //   To do that, we need to keep track of every voice in a list.
+      // ================================================================
+
+      // The top-level variable for example 2.
+      let liveDetune = 0;
+
+      // The list of every voice that is currently playing.
+      // New voices get added; finished voices get removed.
+      const voices = [];
+
+      // ---------------------------------------------------------------
+      // The Voice class: one oscillator plus a gain node, wrapped up
+      // so we can talk to it later (change its detune, stop it).
+      // ---------------------------------------------------------------
+      class Voice {
+        constructor(frequency) {
+          const ac = getContext();
+          const now = ac.currentTime;
+
+          // Build the oscillator.
+          this.osc = ac.createOscillator();
+          this.osc.frequency.value = frequency;
+
+          // Start the new voice at whatever the slider currently says,
+          // so it matches the voices that are already playing.
+          this.osc.detune.value = liveDetune;
+
+          // Gain node with a short fade in to avoid clicks.
+          this.amp = ac.createGain();
+          this.amp.gain.setValueAtTime(0, now);
+          this.amp.gain.linearRampToValueAtTime(0.1, now + 0.02);
+
+          // Connect: oscillator -> gain -> speakers
+          this.osc.connect(this.amp);
+          this.amp.connect(ac.destination);
+
+          // When this oscillator finishes, remove this voice from the list
+          // so the list only ever holds voices that are actually playing.
+          this.osc.onended = () => {
+            const index = voices.indexOf(this);
+            if (index !== -1) voices.splice(index, 1);
+            updateVoiceCount();
+          };
+
+          this.osc.start(now);
+        }
+
+        // Called by the slider to PUSH a new detune value into this voice.
+        setDetune(cents) {
+          this.osc.detune.value = cents;
+        }
+
+        // Fade out quickly, then stop the oscillator.
+        // Stopping triggers onended above, which removes it from the list.
+        stop() {
+          const now = this.amp.context.currentTime;
+          this.amp.gain.cancelScheduledValues(now);
+          this.amp.gain.setValueAtTime(this.amp.gain.value, now);
+          this.amp.gain.linearRampToValueAtTime(0, now + 0.05);
+          this.osc.stop(now + 0.06);
+        }
+      }
+
+      // ---------------------------------------------------------------
+      // The slider for example 2.
+      // ---------------------------------------------------------------
+      const detune2Slider = document.getElementById("detune2Slider");
+      const detune2Readout = document.getElementById("detune2Readout");
+
+      detune2Slider.addEventListener("input", () => {
+        // STEP 1: Update the variable (same as example 1).
+        liveDetune = Number(detune2Slider.value);
+        detune2Readout.textContent = liveDetune;
+
+        // STEP 2: >>> THIS IS THE IMPORTANT PART <<<
+        // PUSH the new value out to every voice that is playing.
+        // This is what makes example 2 "live" and example 1 not.
+        for (const voice of voices) {
+          voice.setDetune(liveDetune);
+        }
+      });
+
+      // ---------------------------------------------------------------
+      // Picking a random note: A minor pentatonic (A C D E G)
+      // over two octaves, starting at A 220 Hz.
+      // The numbers are semitones above A 220.
+      // ---------------------------------------------------------------
+      const pentatonic = [0, 3, 5, 7, 10, 12, 15, 17, 19, 22];
+
+      function randomPentatonicFreq() {
+        const semitones =
+          pentatonic[Math.floor(Math.random() * pentatonic.length)];
+        // Each semitone multiplies the frequency by the 12th root of 2.
+        return 220 * Math.pow(2, semitones / 12);
+      }
+
+      // ---------------------------------------------------------------
+      // Buttons for example 2.
+      // ---------------------------------------------------------------
+
+      // "New note": make a voice and add it to the list.
+      document.getElementById("play2").addEventListener("click", () => {
+        voices.push(new Voice(randomPentatonicFreq()));
+        updateVoiceCount();
+      });
+
+      // "Stop all": tell every voice to stop.
+      // We loop over a copy ([...voices]) because each voice removes
+      // itself from the real list when it ends.
+      document.getElementById("stopAll").addEventListener("click", () => {
+        for (const voice of [...voices]) {
+          voice.stop();
+        }
+      });
+
+      // Show how many voices are in the list right now.
+      function updateVoiceCount() {
+        document.getElementById("voiceCount").textContent = voices.length;
+      }
+    </script>
+  </body>
+</html>
